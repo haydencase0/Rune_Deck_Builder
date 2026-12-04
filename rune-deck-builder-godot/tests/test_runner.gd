@@ -4,7 +4,7 @@ func _init() -> void:
 	call_deferred("_run")
 
 func _run() -> void:
-	var results := [DeckTests.run(), SequenceTests.run(), MatchTests.run(), ComputerTests.run(), RoundTests.run(), ResolutionTests.run(), ManaTests.run()]
+	var results := [DeckTests.run(), SequenceTests.run(), MatchTests.run(), ComputerTests.run(), RoundTests.run(), ResolutionTests.run(), ManaTests.run(), PlacementBonusTests.run(), CardRulesTests.run()]
 	results.append(await BattleScreenTests.run(self))
 	var all_passed := true
 	for result in results:

@@ -9,14 +9,31 @@ const DEEP := Color("#0d1011")
 const HEALTH := Color("#bd7169")
 const MANA := Color("#749db7")
 const SANITY := Color("#a18db8")
+const SHIELD := Color("#91aaa0")
 const ACTIVATION_PAUSE_SECONDS := 1.0
+const COMPUTER_STRATEGY_NAMES := {
+	ComputerPlayer.Strategy.FIRST_AVAILABLE: "First available",
+	ComputerPlayer.Strategy.SLOT_BONUSES: "Slot bonuses",
+	ComputerPlayer.Strategy.FAMILY_BONUSES: "Family bonuses",
+	ComputerPlayer.Strategy.DAMAGE: "Damage",
+}
+const COMBO_REWARDS := {
+	"body": ["+10 Mana", "+8 Sanity"],
+	"soul": ["+8 Sanity", "10 Physical Damage"],
+	"mind": ["+7 Life", "Steal Up to 10 Mana"],
+	"generic": ["+%d Shield" % PlacementBonuses.SHIELD_AMOUNT, "+5 Life, +5 Mana, +4 Sanity"],
+}
 
 var game_state: GameState
 var status_label: Label
-var event_label: Label
+var event_label: RichTextLabel
+var event_detail: RichTextLabel
+var event_log_dialog: AcceptDialog
+var shown_events := ""
 var hand_row: HBoxContainer
 var battle_row: HBoxContainer
 var opponent_hand_label: Label
+var opponent_model_label: Label
 var opponent_fan: HBoxContainer
 var hand_title: Label
 var reroll_label: Label
@@ -25,6 +42,7 @@ var round_label: Label
 var action_button: Button
 var phase_labels: Array[Label] = []
 var active_activation: Dictionary = {}
+var choosing := false
 
 func _ready() -> void:
 	game_state = GameState.new(1842)
@@ -73,10 +91,24 @@ func _top_bar() -> Control:
 	round_label = _label("", 10, MUTED)
 	round_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	bar.add_child(round_label)
-	var room := _label("LOCAL MATCH  ·  ◌", 9, MUTED)
-	room.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	room.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	bar.add_child(room)
+	var opponent_controls := HBoxContainer.new()
+	opponent_controls.alignment = BoxContainer.ALIGNMENT_END
+	opponent_controls.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var strategy := OptionButton.new()
+	strategy.name = "ComputerStrategy"
+	for id in COMPUTER_STRATEGY_NAMES:
+		strategy.add_item("CPU: " + COMPUTER_STRATEGY_NAMES[id], id)
+	strategy.add_theme_font_size_override("font_size", 11)
+	strategy.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	strategy.item_selected.connect(func(index: int) -> void:
+		if not game_state.computer.set_strategy(strategy.get_item_id(index)):
+			strategy.select(0)
+			game_state.computer.set_strategy(ComputerPlayer.Strategy.FIRST_AVAILABLE)
+			status_label.text = "PLACEMENT MODEL UNAVAILABLE"
+		opponent_model_label.text = _opponent_model_text()
+	)
+	opponent_controls.add_child(strategy)
+	bar.add_child(opponent_controls)
 	return bar
 
 func _phase_banner() -> Control:
@@ -98,10 +130,14 @@ func _phase_banner() -> Control:
 func _opponent_hand() -> Control:
 	var panel := PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _box(Color("#101415"), Color("#353a3a"), 1, 5))
+	var contents := HBoxContainer.new()
+	contents.add_theme_constant_override("separation", 18)
+	panel.add_child(contents)
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 18)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
-	panel.add_child(row)
+	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	contents.add_child(row)
 	opponent_hand_label = _label("", 9, MUTED)
 	opponent_hand_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	row.add_child(opponent_hand_label)
@@ -109,21 +145,32 @@ func _opponent_hand() -> Control:
 	opponent_fan.alignment = BoxContainer.ALIGNMENT_CENTER
 	opponent_fan.add_theme_constant_override("separation", -3)
 	row.add_child(opponent_fan)
+	opponent_model_label = _label(_opponent_model_text(), 10, BRASS)
+	opponent_model_label.name = "OpponentModel"
+	opponent_model_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	contents.add_child(opponent_model_label)
 	return panel
 
 func _refresh_opponent_hand() -> void:
+	opponent_model_label.text = _opponent_model_text()
 	var count := game_state.hands[1].hand_count()
-	opponent_hand_label.text = "ENEMY HAND  ·  %d RUNES" % count
+	var revealed := game_state.round_rules.revealed[0]
+	opponent_hand_label.text = "ENEMY HAND  ·  %d RUNES%s" % [count, "  ·  SCRY" if revealed else ""]
 	_clear_children(opponent_fan)
-	for _index in range(count):
+	for rune in game_state.hands[1].slots:
+		if rune.is_empty():
+			continue
 		var card := Label.new()
-		card.text = "✦"
+		card.text = rune["name"] if revealed else "✦"
 		card.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		card.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		card.custom_minimum_size = Vector2(26, 22)
-		card.add_theme_font_size_override("font_size", 12)
+		card.add_theme_font_size_override("font_size", 10 if revealed else 12)
 		card.add_theme_color_override("font_color", Color("#9b6b63"))
-		card.add_theme_stylebox_override("normal", _box(Color("#542d42"), Color("#8f7048"), 1, 5))
+		card.add_theme_stylebox_override("normal", _box(_rune_color(rune) if revealed else Color("#542d42"), Color("#8f7048"), 1, 5))
+		if revealed:
+			card.add_theme_color_override("font_color", INK)
+			card.tooltip_text = rune["text"]
 		opponent_fan.add_child(card)
 
 func _battle_area() -> Control:
@@ -149,11 +196,39 @@ func _player_lane(player_index: int, opponent: bool) -> Control:
 	var name := _label("COMPUTER" if opponent else "YOUR KEEPER", 14, INK)
 	name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(name)
+	var conditions := _conditions(player_index)
+	if not conditions.is_empty():
+		head.add_child(_label(conditions, 9, MUTED))
 	head.add_child(_label("%d / 7 PLACED" % _placed_count(player_index), 9, DIM))
 	column.add_child(head)
 	column.add_child(_resources(player_index))
 	column.add_child(_board(player_index, opponent))
+	column.add_child(_combos(player_index, opponent))
 	return panel
+
+func _opponent_model_text() -> String:
+	return "CPU · " + COMPUTER_STRATEGY_NAMES[game_state.computer.get_strategy()]
+
+func _conditions(player: int) -> String:
+	var resources: Dictionary = game_state.resources[player]
+	var labels := PackedStringArray()
+	if player == PlacementController.PLAYER_ONE and game_state.round_rules.disguise_next[player]:
+		labels.append("LIE READY")
+	if resources.get("bleeding", false):
+		labels.append("BLEEDING")
+	for key in ["ward", "predict"]:
+		if resources.get(key, 0) > 0:
+			labels.append("%s %d" % [key.to_upper(), resources[key]])
+	var physical := int(resources.get("frost_physical", 0))
+	var psychic := int(resources.get("frost_psychic", 0))
+	if physical > 0 or psychic > 0:
+		labels.append("FROST %d/%d" % [physical, psychic])
+	if game_state.phase == GameState.Phase.RESOLVE:
+		if game_state.round_rules.burn[player] > 0:
+			labels.append("BURN %d" % game_state.round_rules.burn[player])
+		if game_state.round_rules.omnipotent[player]:
+			labels.append("OMNIPOTENCE")
+	return " · ".join(labels)
 
 func _resources(player_index: int) -> Control:
 	var row := HBoxContainer.new()
@@ -163,6 +238,8 @@ func _resources(player_index: int) -> Control:
 	row.add_child(_meter("HEALTH", int(resource["health"]), 100, HEALTH))
 	row.add_child(_meter("MANA", int(resource["mana"]), 100, MANA))
 	row.add_child(_meter("SANITY", int(resource["sanity"]), 100, SANITY))
+	var shield := int(resource.get("shield", 0))
+	row.add_child(_meter("SHIELD", shield, maxi(shield, PlacementBonuses.SHIELD_AMOUNT), SHIELD))
 	return row
 
 func _meter(title: String, value: int, maximum: int, color: Color) -> Control:
@@ -188,19 +265,37 @@ func _board(player_index: int, opponent: bool) -> Control:
 	row.add_theme_constant_override("separation", 5)
 	if opponent:
 		row.alignment = BoxContainer.ALIGNMENT_END
-	var board: Array = game_state.placement.boards[player_index] if not game_state.placement.boards.is_empty() else []
+	var board := game_state.board_for_viewer(player_index, PlacementController.PLAYER_ONE)
+	var resolving_slot := int(active_activation.get("slot", 0)) - 1
+	var rune_cancelled := false
+	var rune_skipped := false
+	for effect in active_activation.get("effects", []):
+		if effect["player"] == player_index:
+			rune_cancelled = effect["cancelled"]
+			rune_skipped = effect.get("skipped", false)
+			break
 	for display_slot in range(RuneDefinitions.SLOT_COUNT):
 		var slot_index := RuneDefinitions.SLOT_COUNT - 1 - display_slot if opponent else display_slot
 		var slot := PanelContainer.new()
 		slot.name = "Slot%d" % slot_index
 		slot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		slot.custom_minimum_size = Vector2(76, 180)
-		var filled: bool = not board.is_empty() and not board[slot_index].is_empty()
-		var color := Color("#252a2b")
-		if filled:
-			color = _rune_color(board[slot_index])
-		var active: bool = game_state.phase == GameState.Phase.RESOLVE and int(active_activation.get("player", -1)) == player_index and int(active_activation.get("slot", 0)) == slot_index + 1
-		var style := _box(color.lightened(0.18) if active else color, BRASS if active else (Color("#91744d") if filled else Color("#424847")), 3 if active else 1, 4)
+		var rune: Dictionary = board[slot_index] if not board.is_empty() else {}
+		var filled := not rune.is_empty()
+		var color := _rune_color(rune)
+		var resolving: bool = filled and game_state.phase == GameState.Phase.RESOLVE and slot_index == resolving_slot
+		var active := resolving and not rune_cancelled and not rune_skipped
+		var border := Color("#91744d") if filled else Color("#424847")
+		var border_width := 1
+		if active:
+			color = color.lightened(0.18)
+			border = BRASS
+			border_width = 3
+		elif resolving and rune_cancelled:
+			color = color.darkened(0.35)
+			border = HEALTH
+			border_width = 2
+		var style := _box(color, border, border_width, 4)
 		style.content_margin_left = 6
 		style.content_margin_right = 6
 		if active:
@@ -208,8 +303,16 @@ func _board(player_index: int, opponent: bool) -> Control:
 			style.shadow_size = 8
 		slot.add_theme_stylebox_override("panel", style)
 		if filled:
-			slot.tooltip_text = "%s\n%s" % [board[slot_index].get("name", "Rune"), board[slot_index].get("text", "")]
-			slot.add_child(_card_face(board[slot_index], slot_index, true))
+			slot.tooltip_text = "%s\n%s" % [rune.get("name", "Rune"), rune.get("text", "")]
+			if rune.has("bonus_identity"):
+				var identity := RuneDefinitions.bonus_identity(rune)
+				slot.tooltip_text += "\n\nCounts as %s (%s) for board bonuses." % [identity["name"], identity["family"].capitalize()]
+			if rune.has("constrained_to"):
+				slot.tooltip_text += "\n\nFizzled by Constrain."
+			var face := _card_face(rune, slot_index, true)
+			if not opponent and game_state.phase == GameState.Phase.PLACE and rune.has("disguise"):
+				face.add_child(_disguise_overlay(rune["disguise"]))
+			slot.add_child(face)
 		else:
 			var label := _label("%02d\n+" % [slot_index + 1], 12, DIM)
 			label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -217,6 +320,62 @@ func _board(player_index: int, opponent: bool) -> Control:
 			slot.add_child(label)
 		row.add_child(slot)
 	return row
+
+func _disguise_overlay(disguise: Dictionary) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.name = "DisguiseOverlay"
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var style := _box(DEEP, BRASS, 1, 3)
+	style.content_margin_left = 3
+	style.content_margin_right = 3
+	style.content_margin_top = 1
+	style.content_margin_bottom = 1
+	panel.add_theme_stylebox_override("panel", style)
+	var caption := _label("Opponent sees\n%s" % disguise["name"], 9, BRASS)
+	caption.name = "Caption"
+	caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	caption.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	panel.add_child(caption)
+	return panel
+
+func _combos(player_index: int, opponent: bool) -> Control:
+	var panel := PanelContainer.new()
+	panel.name = "ComputerCombos" if opponent else "PlayerCombos"
+	panel.add_theme_stylebox_override("panel", _box(Color("#101415"), Color("#353a3a"), 1, 4))
+	var grid := GridContainer.new()
+	grid.name = "Progress"
+	grid.columns = 3
+	grid.add_theme_constant_override("h_separation", 16)
+	grid.add_theme_constant_override("v_separation", 3)
+	panel.add_child(grid)
+	grid.add_child(_label("COMBOS", 10, BRASS))
+	grid.add_child(_label("FAMILY BONUS", 10, MUTED))
+	grid.add_child(_label("SLOT BONUS", 10, MUTED))
+	var board := game_state.board_for_viewer(player_index, PlacementController.PLAYER_ONE)
+	var target := PlacementBonuses.FAMILY_THRESHOLD
+	for family in COMBO_REWARDS:
+		var family_name: String = family.capitalize()
+		var rewards: Array = COMBO_REWARDS[family]
+		var family_count := mini(PlacementBonuses.count_family(board, family), target)
+		var slots: Array = PlacementBonuses.BONUS_SLOTS[family]
+		var slot_count := PlacementBonuses.count_matching_slots(board, family, slots)
+		var slot_numbers := PackedStringArray()
+		for slot in slots:
+			slot_numbers.append(str(slot))
+		var requirement := "%s %s" % ["Slot" if slots.size() == 1 else "Slots", " & ".join(slot_numbers)]
+		grid.add_child(_label(family_name, 12, INK))
+		var family_progress := _combo_label("%d/%d  ·  %s" % [family_count, target, rewards[0]], family_count == target)
+		family_progress.name = family_name + "Family"
+		grid.add_child(family_progress)
+		var slot_progress := _combo_label("%s  ·  %d/%d  ·  %s" % [requirement, slot_count, slots.size(), rewards[1]], slot_count == slots.size())
+		slot_progress.name = family_name + "Slots"
+		grid.add_child(slot_progress)
+	return panel
+
+func _combo_label(text: String, complete: bool) -> Label:
+	var label := _label(text + "  ✓" if complete else text, 12, BRASS if complete else INK)
+	label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return label
 
 func _mirror_spine() -> Control:
 	var box := VBoxContainer.new()
@@ -261,14 +420,18 @@ func _player_area() -> Control:
 	hand_row.add_theme_constant_override("separation", 6)
 	hand_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	hand_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	column.add_child(hand_row)
+	var hand_scroll := ScrollContainer.new()
+	hand_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	hand_scroll.follow_focus = true
+	hand_scroll.add_child(hand_row)
+	column.add_child(hand_scroll)
 	var controls := HBoxContainer.new()
-	var hint := _label("Click a rune to select it during reroll, or place it into the next keeper slot.", 9, DIM)
-	hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	controls.add_child(hint)
+	controls.add_theme_constant_override("separation", 12)
+	controls.add_child(_event_log_panel())
 	action_button = Button.new()
 	action_button.text = "SEAL DRAW  ↗"
 	action_button.custom_minimum_size = Vector2(145, 30)
+	action_button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	action_button.add_theme_color_override("font_color", Color("#211c15"))
 	action_button.add_theme_stylebox_override("normal", _box(BRASS, Color("#d6b87c"), 1, 3))
 	action_button.pressed.connect(_on_action_pressed)
@@ -279,21 +442,26 @@ func _player_area() -> Control:
 func _refresh_hand() -> void:
 	if not hand_row: return
 	_clear_children(hand_row)
+	var placement_slot := _human_placement_slot()
 	for index in range(game_state.hands[0].slots.size()):
 		var rune: Dictionary = game_state.hands[0].slots[index]
 		if rune.is_empty(): continue
 		var button := Button.new()
 		button.tooltip_text = "%s\n%s" % [rune.get("name", "Rune"), rune.get("text", "")]
-		button.custom_minimum_size = Vector2(124, 186)
+		button.custom_minimum_size = Vector2(124, 204)
 		button.focus_mode = Control.FOCUS_ALL
 		var selected := game_state.phase == GameState.Phase.REROLL and game_state.hands[0].reroll_selection.has(index)
 		var color := _rune_color(rune)
 		button.add_theme_stylebox_override("normal", _box(color.lightened(0.12) if selected else color, BRASS if selected else Color("#806c4d"), 2 if selected else 1, 4))
 		button.add_theme_stylebox_override("hover", _box(color.lightened(0.15), BRASS, 2, 4))
 		button.add_theme_stylebox_override("disabled", _box(color.darkened(0.12), Color("#55534b"), 1, 4))
-		button.disabled = game_state.phase != GameState.Phase.REROLL and not (game_state.phase == GameState.Phase.PLACE and game_state.placement.current_player() == PlacementController.PLAYER_ONE)
 		if game_state.phase == GameState.Phase.REROLL:
 			button.disabled = not selected and _rerolls_remaining() == 0
+		else:
+			var issue := game_state.placement_issue(0, index, placement_slot)
+			button.disabled = not issue.is_empty()
+			if button.disabled and game_state.phase == GameState.Phase.PLACE and RuneDefinitions.FINISHERS.has(RuneDefinitions.key(rune)):
+				button.tooltip_text += "\n\n" + issue
 		var margin := MarginContainer.new()
 		margin.name = "CardMargin"
 		margin.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -309,24 +477,41 @@ func _card_face(rune: Dictionary, index: int, compact: bool) -> VBoxContainer:
 	var face := VBoxContainer.new()
 	face.name = "CardFace"
 	face.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	face.add_theme_constant_override("separation", 4)
+	face.add_theme_constant_override("separation", 3)
 	var heading := HBoxContainer.new()
+	heading.name = "Heading"
 	heading.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	heading.add_theme_constant_override("separation", 2 if compact else 4)
 	var number := _label("%02d" % [index + 1], 9, MUTED)
-	number.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	number.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	var family := _label(str(rune.get("family", "generic")).capitalize(), 9 if compact else 11, INK)
+	family.name = "Family"
+	family.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	family.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	family.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var symbol := _label(str(rune.get("symbol", "◇")), 16, BRASS)
+	symbol.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	var edge_width := maxf(number.get_minimum_size().x, symbol.get_minimum_size().x)
+	number.custom_minimum_size.x = edge_width
+	symbol.custom_minimum_size.x = edge_width
 	heading.add_child(number)
-	heading.add_child(_label(str(rune.get("symbol", "◇")), 16, BRASS))
+	heading.add_child(family)
+	heading.add_child(symbol)
 	face.add_child(heading)
 	var title := _label(str(rune.get("name", "Rune")), 12 if compact else 13, INK)
 	title.name = "Title"
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.custom_minimum_size.y = 30
+	title.custom_minimum_size.y = 24
 	face.add_child(title)
 	var divider := HSeparator.new()
 	divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	face.add_child(divider)
-	var effect := _label(str(rune.get("text", "")), 11 if compact else 12, INK)
+	var description := str(rune.get("text", ""))
+	var effect_size := 11
+	if compact:
+		effect_size = 9 if description.length() > 70 else 10
+	var effect := _label(description, effect_size, INK)
 	effect.name = "Effect"
 	effect.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	effect.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -347,25 +532,75 @@ func _rune_color(rune: Dictionary) -> Color:
 	return {"body": Color("#482d31"), "soul": Color("#263b45"), "mind": Color("#3c3047"), "generic": Color("#3d382b")}.get(str(rune.get("family", "generic")), Color("#252a2b"))
 
 func _footer() -> Control:
-	var column := VBoxContainer.new()
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size.y = 32
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	column.add_child(scroll)
-	event_label = _label("", 9, MUTED)
-	event_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	event_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.add_child(event_label)
 	footer_label = _label("", 8, DIM)
 	footer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	column.add_child(footer_label)
-	return column
+	return footer_label
+
+func _event_log_panel() -> Control:
+	var panel := PanelContainer.new()
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var style := _box(Color("#101415"), Color("#353a3a"), 1, 4)
+	style.content_margin_top = 4
+	style.content_margin_bottom = 4
+	panel.add_theme_stylebox_override("panel", style)
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	panel.add_child(row)
+	var open_log := Button.new()
+	open_log.name = "OpenBattleLog"
+	open_log.text = "Battle Log ↗"
+	open_log.tooltip_text = "Open the full battle log."
+	open_log.pressed.connect(_open_event_log)
+	row.add_child(open_log)
+	event_label = _event_view(38, 11)
+	row.add_child(event_label)
+
+	event_log_dialog = AcceptDialog.new()
+	event_log_dialog.title = "Battle Log"
+	event_log_dialog.ok_button_text = "Close"
+	event_detail = _event_view(390, 14)
+	event_detail.custom_minimum_size.x = 780
+	event_log_dialog.add_child(event_detail)
+	add_child(event_log_dialog)
+	return panel
+
+func _event_view(height: int, font_size: int) -> RichTextLabel:
+	var view := RichTextLabel.new()
+	view.custom_minimum_size.y = height
+	view.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	view.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	view.scroll_following = true
+	view.selection_enabled = true
+	view.focus_mode = Control.FOCUS_ALL
+	view.add_theme_color_override("default_color", INK)
+	view.add_theme_font_size_override("normal_font_size", font_size)
+	return view
+
+func _open_event_log() -> void:
+	event_log_dialog.popup_centered()
+	event_detail.grab_focus()
+
+func _refresh_event_log() -> void:
+	var messages := "\n".join(game_state.event_log.messages())
+	if messages == shown_events:
+		return
+	var appended := messages.begins_with(shown_events)
+	var text := messages.substr(shown_events.length()) if appended else messages
+	for view in [event_label, event_detail]:
+		if not appended:
+			view.clear()
+		view.add_text(text)
+	shown_events = messages
 
 func _on_action_pressed() -> void:
-	if game_state.phase == GameState.Phase.RESOLVE:
+	if choosing or game_state.phase == GameState.Phase.RESOLVE:
 		return
 	if game_state.phase == GameState.Phase.REROLL:
 		game_state.confirm_reroll_phase()
+	elif game_state.phase == GameState.Phase.PLACE and game_state.placement.current_player() == PlacementController.PLAYER_TWO:
+		game_state.play_computer_turn(1)
+		_advance_computer_turn()
 	elif game_state.phase == GameState.Phase.PLACE and game_state.placement.is_complete():
 		await _animate_resolution()
 		return
@@ -374,24 +609,74 @@ func _on_action_pressed() -> void:
 	_refresh_view()
 
 func _on_hand_pressed(index: int) -> void:
-	if game_state.phase == GameState.Phase.RESOLVE:
+	if choosing or game_state.phase == GameState.Phase.RESOLVE:
 		return
 	if game_state.phase == GameState.Phase.REROLL:
 		game_state.hands[0].select_for_reroll(index)
 	elif game_state.phase == GameState.Phase.PLACE:
-		var player := game_state.placement.current_player()
-		if player == PlacementController.PLAYER_ONE:
-			if game_state.place_rune(player, index, _placed_count(player)):
-				game_state.play_computer_turn()
+		var slot := _human_placement_slot()
+		if not game_state.can_place_rune(0, index, slot):
+			return
+		if game_state.placement.current_player() == PlacementController.PLAYER_ONE:
+			var reaction := game_state.riposte_index(1)
+			if reaction != -1:
+				game_state.place_rune(1, reaction, slot)
+		if game_state.place_rune(0, index, slot):
+			var options := game_state.constrain_options(0)
+			if not options.is_empty():
+				_refresh_view()
+				var family: String = await _choose_option("Choose a rune family", options, true)
+				game_state.choose_constrain_family(0, family)
+			_advance_computer_turn()
 	_refresh_view()
+
+func _human_placement_slot() -> int:
+	return game_state.placement.next_slot(game_state.placement.current_player()) if game_state.phase == GameState.Phase.PLACE and not game_state.placement.is_complete() else -1
+
+func _advance_computer_turn() -> void:
+	while game_state.placement.current_player() == PlacementController.PLAYER_TWO and game_state.riposte_index(0) == -1:
+		if game_state.play_computer_turn(1) == 0:
+			break
+
+func _choose_option(title: String, options: Dictionary, require_selection: bool = false) -> Variant:
+	choosing = true
+	if event_log_dialog.visible:
+		await event_log_dialog.visibility_changed
+		await get_tree().process_frame
+	var menu := PopupMenu.new()
+	menu.name = "RuneChoice"
+	var keys := options.keys()
+	var selection: Array = [null if require_selection else keys[0]]
+	menu.add_separator(title)
+	for index in range(keys.size()):
+		menu.add_item(options[keys[index]], index)
+	menu.id_pressed.connect(func(id: int) -> void: selection[0] = keys[id])
+	add_child(menu)
+	while true:
+		menu.popup_centered()
+		await menu.popup_hide
+		if selection[0] != null:
+			break
+		await get_tree().process_frame
+	menu.queue_free()
+	choosing = false
+	return selection[0]
 
 func _animate_resolution() -> void:
 	if not game_state.begin_resolution():
 		return
 	while game_state.has_pending_activations():
-		active_activation = game_state.resolve_next_activation()
+		var options := game_state.resolution_options(0)
+		var choice: Variant = null
+		if not options.is_empty():
+			var imitating := typeof(options.keys()[0]) == TYPE_INT
+			var prompt := "Choose a rune to imitate" if imitating else "Choose a resource to damage"
+			_refresh_view()
+			status_label.text = prompt
+			choice = await _choose_option(prompt, options, imitating)
+		active_activation = game_state.resolve_next_activation(choice)
 		_refresh_view()
-		_pulse_active_card()
+		_pulse_active_cards()
 		await get_tree().create_timer(ACTIVATION_PAUSE_SECONDS).timeout
 		if not is_inside_tree():
 			return
@@ -399,14 +684,17 @@ func _animate_resolution() -> void:
 	game_state.finish_resolution()
 	_refresh_view()
 
-func _pulse_active_card() -> void:
-	var board_name := "PlayerBoard" if int(active_activation["player"]) == 0 else "ComputerBoard"
-	var board := battle_row.find_child(board_name, true, false)
-	var slot: PanelContainer = board.get_node("Slot%d" % (int(active_activation["slot"]) - 1))
-	var style: StyleBoxFlat = slot.get_theme_stylebox("panel")
-	var pulse := slot.create_tween()
-	pulse.tween_property(style, "shadow_size", 18, 0.2).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
-	pulse.tween_property(style, "shadow_size", 8, 0.5).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+func _pulse_active_cards() -> void:
+	for effect in active_activation["effects"]:
+		if effect["cancelled"] or effect.get("skipped", false):
+			continue
+		var board_name := "PlayerBoard" if int(effect["player"]) == 0 else "ComputerBoard"
+		var board := battle_row.find_child(board_name, true, false)
+		var slot: PanelContainer = board.get_node("Slot%d" % (int(active_activation["slot"]) - 1))
+		var style: StyleBoxFlat = slot.get_theme_stylebox("panel")
+		var pulse := slot.create_tween()
+		pulse.tween_property(style, "shadow_size", 18, 0.2).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+		pulse.tween_property(style, "shadow_size", 8, 0.5).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 
 func _refresh_view() -> void:
 	_refresh_battle_area()
@@ -415,8 +703,8 @@ func _refresh_view() -> void:
 	round_label.text = "ROUND %02d   —   ◇" % game_state.round_number
 	hand_title.text = "YOUR HAND  ·  %d RUNES" % game_state.hands[0].hand_count()
 	reroll_label.text = "REDRAWS LEFT  %d" % _rerolls_remaining() if game_state.phase == GameState.Phase.REROLL else ""
-	footer_label.text = "DECK %d  ·  DISCARD %d     |     ACTIVATION ORDER  ·  1 2 3 4 5 6 7  ·  RETURN 7 6 5 4 3 2 1" % [game_state.decks[0].cards_remaining(), game_state.decks[0].discard_pile.size()]
-	event_label.text = "EVENT LOG\n" + "\n".join(game_state.event_log.messages())
+	footer_label.text = "DECK %d  ·  DISCARD %d     |     PAIRED ACTIVATIONS  ·  1 2 3 4 5 6 7  ·  RETURN 7 6 5 4 3 2 1" % [game_state.decks[0].cards_remaining(), game_state.decks[0].discard_pile.size()]
+	_refresh_event_log()
 	_update_phase_labels()
 	match game_state.phase:
 		GameState.Phase.REROLL:
@@ -428,19 +716,27 @@ func _refresh_view() -> void:
 			action_button.disabled = false
 		GameState.Phase.PLACE:
 			var complete := game_state.placement.is_complete()
-			if complete:
+			var choosing_constrain := game_state.round_rules.pending_constrain == PlacementController.PLAYER_ONE
+			if choosing_constrain:
+				status_label.text = "CONSTRAIN  ·  CHOOSE BODY, MIND, OR SOUL"
+			elif complete:
 				status_label.text = "BOARDS COMPLETE  ·  RESOLVE THE ROUND"
+			elif game_state.placement.current_player() == PlacementController.PLAYER_TWO:
+				status_label.text = "COMPUTER TURN  ·  PLACE RIPOSTE OR CONTINUE"
 			else:
-				var turn := "YOUR TURN" if game_state.placement.current_player() == PlacementController.PLAYER_ONE else "COMPUTER TURN"
-				status_label.text = "%s  ·  PLACE %d RUNE(S)" % [turn, game_state.placement.block_remaining]
-			action_button.text = "RESOLVE ROUND  ↗"
-			action_button.disabled = not complete
+				status_label.text = "YOUR TURN  ·  PLACE %d RUNE(S)" % game_state.placement.block_remaining
+			var constrained_family := game_state.round_rules.constrained_families[0]
+			if not choosing_constrain and not complete and not constrained_family.is_empty():
+				status_label.text += "  ·  CONSTRAIN: %s OR GENERIC TO AVOID FIZZLING" % constrained_family.to_upper()
+			var computer_turn := game_state.placement.current_player() == PlacementController.PLAYER_TWO
+			action_button.text = "CONTINUE  ↗" if computer_turn else "RESOLVE ROUND  ↗"
+			action_button.disabled = choosing_constrain or (not complete and not computer_turn)
 		GameState.Phase.RESOLVE:
-			var player_name := "YOUR KEEPER" if int(active_activation.get("player", 0)) == 0 else "COMPUTER"
 			var direction := "FORWARD" if int(active_activation.get("direction", 1)) == 1 else "RETURN"
-			var effects: Array = active_activation.get("effects", [])
-			var message := str(effects[0]["message"]) if not effects.is_empty() else "Empty slot."
-			status_label.text = "%s %02d/%02d  ·  %s SLOT %02d  ·  %s" % [direction, game_state.resolution_index, game_state.resolution_route.size(), player_name, int(active_activation.get("slot", 0)), message]
+			var messages := PackedStringArray()
+			for effect in active_activation.get("effects", []):
+				messages.append(effect["message"])
+			status_label.text = "%s %02d/%02d  ·  SLOT %02d  ·  %s" % [direction, game_state.resolution_index, game_state.resolution_route.size(), int(active_activation.get("slot", 0)), "  ·  ".join(messages)]
 			action_button.text = "RESOLVING..."
 			action_button.disabled = true
 		GameState.Phase.OUTCOME:

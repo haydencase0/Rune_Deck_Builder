@@ -12,16 +12,26 @@ static func run() -> Dictionary:
 	checks["cannot restart or advance mid-resolution"] = not state.begin_resolution() and not state.start_next_round() and state.resolve_round().get("result") == "invalid"
 	checks["placement blocked"] = not state.place_rune(0, 7, 0) and state.play_computer_turn() == 0
 	var activation_counts := {}
-	for index in range(28):
+	for index in range(14):
 		var event := state.resolve_next_activation()
 		checks["activation %d" % index] = event.get("event") == index + 1 and state.resolution_index == index + 1 and state.phase == GameState.Phase.RESOLVE
-		checks["direction %d" % index] = event.get("direction") == (1 if index < 14 else -1)
+		checks["direction %d" % index] = event.get("direction") == (1 if index < 7 else -1)
+		checks["two runes in pair %d" % index] = event["effects"].size() == 2
 		checks["no early discard or refill %d" % index] = state.hands[0].hand_count() == 3 and state.hands[1].hand_count() == 3 and state.decks[0].discard_pile.is_empty() and state.decks[1].discard_pile.is_empty()
-		var key := "%d/%d" % [event.get("player", -1), event.get("slot", -1)]
-		activation_counts[key] = int(activation_counts.get(key, 0)) + 1
+		for effect in event["effects"]:
+			var key := "%d/%d" % [effect["player"], event["slot"]]
+			activation_counts[key] = int(activation_counts.get(key, 0)) + 1
 		if index == 0:
-			checks["first card applies only its own effect"] = state.resources[0]["health"] == 101 and state.resources[1]["health"] == 99
-			checks["only first activation logged"] = state.event_log.messages().has("Activation 1: Player 1, slot 1.") and not state.event_log.messages().has("Activation 2: Player 2, slot 1.")
+			for player in range(2):
+				checks["first pair applies player %d's effect" % player] = state.resources[player]["health"] == before[player]["health"] + 1 and state.resources[player]["shield"] == before[player]["shield"] - 1
+			checks["only first pair logged"] = state.event_log.messages().has("Activation 1: Both boards, slot 1.") and not state.event_log.messages().has("Activation 2: Both boards, slot 2.")
+		if index == 6 or index == 7:
+			for player in range(2):
+				checks["Mirror for player %d activates at step %d with one payment" % [player, index + 1]] = (
+					not event["effects"][player]["fizzled"]
+					and state.resources[player]["mana"] == 1
+					and state.resources[player]["sanity"] == before[player]["sanity"] - 4
+				)
 	for player in range(2):
 		for slot in range(1, 8):
 			checks["forward and return %d/%d" % [player, slot]] = activation_counts.get("%d/%d" % [player, slot], 0) == 2
@@ -38,7 +48,7 @@ static func run() -> Dictionary:
 	return {
 		"name": "stepped_resolution",
 		"passed": failures.is_empty(),
-		"details": "per-card effects/logs, forward/return visits, delayed cleanup, and matching outcomes" if failures.is_empty() else ", ".join(failures)
+		"details": "paired effects and logs, forward and return visits, delayed cleanup, and matching outcomes" if failures.is_empty() else ", ".join(failures)
 	}
 
 static func _new_state() -> GameState:
@@ -54,4 +64,7 @@ static func _new_state() -> GameState:
 	for index in range(RuneDefinitions.SLOT_COUNT):
 		state.place_rune(0, index, index)
 		state.play_computer_turn()
+	for player in range(2):
+		state.placement.boards[player][6] = RuneDefinitions.catalog()["mirror"]
+		state.resources[player]["mana"] = 6
 	return state

@@ -5,12 +5,13 @@ static func run() -> Dictionary:
 	var log := EventLog.new()
 	var deck := DeckManager.new(7)
 	var hand := HandManager.new()
+	var deck_after_draw := RuneDefinitions.build_test_deck().size() - HandManager.HAND_SIZE
 	hand.start_round(deck, log)
 	var before := hand.hand_count()
 	hand.select_for_reroll(0)
 	hand.select_for_reroll(1)
 	hand.resolve_reroll(deck, log)
-	var checks := {"draw and batch reroll": before == 10 and hand.hand_count() == 10 and deck.cards_remaining() == 64}
+	var checks := {"draw and batch reroll": before == 10 and hand.hand_count() == 10 and deck.cards_remaining() == deck_after_draw}
 	var limited_deck := DeckManager.new(19)
 	var limited_hand := HandManager.new()
 	limited_hand.start_round(limited_deck, log)
@@ -24,7 +25,7 @@ static func run() -> Dictionary:
 	limited_hand.resolve_reroll(limited_deck, log)
 	for index in range(10):
 		checks["only selected rune replaced %d" % index] = (limited_hand.slots[index] != original_hand[index]) == selected.has(index) and limited_hand.reroll_locks[index] == selected.has(index)
-	checks["hand and deck conserved"] = limited_hand.hand_count() == 10 and limited_deck.cards_remaining() == 64 and limited_hand.reroll_selection.is_empty()
+	checks["hand and deck conserved"] = limited_hand.hand_count() == 10 and limited_deck.cards_remaining() == deck_after_draw and limited_hand.reroll_selection.is_empty()
 	checks["replacement stays locked"] = not limited_hand.select_for_reroll(0)
 	limited_hand.start_round(limited_deck, log)
 	checks["new round restores allowance"] = limited_hand.rerolls_remaining() == 4 and limited_hand.select_for_reroll(0)
@@ -43,7 +44,7 @@ static func run() -> Dictionary:
 	for index in range(10):
 		if oversized_hand.slots[index] != oversized_before[index]:
 			changed += 1
-	checks["batch cannot exceed four"] = changed == 4 and oversized_hand.hand_count() == 10 and oversized_deck.cards_remaining() == 64
+	checks["batch cannot exceed four"] = changed == 4 and oversized_hand.hand_count() == 10 and oversized_deck.cards_remaining() == deck_after_draw
 	var failures: Array[String] = []
 	for check in checks:
 		if not checks[check]:

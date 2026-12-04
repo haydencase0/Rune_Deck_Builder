@@ -8,12 +8,22 @@ var slots: Array[Dictionary] = []
 var reroll_locks: Array[bool] = []
 var reroll_selection: Array[int] = []
 
-func start_round(deck: DeckManager, log: EventLog) -> void:
+func start_round(deck: DeckManager, log: EventLog, extra_draws: int = 0) -> void:
 	reroll_locks.clear()
 	reroll_selection.clear()
 	for _index in range(slots.size()):
 		reroll_locks.append(false)
 	refill(deck)
+	for _index in range(extra_draws):
+		var rune := deck.draw_one()
+		if rune.is_empty():
+			break
+		var empty := _find_empty_slot()
+		if empty == -1:
+			slots.append(rune)
+			reroll_locks.append(false)
+		else:
+			slots[empty] = rune
 	log.record("hand", "Hand prepared with %d runes." % hand_count())
 
 func refill(deck: DeckManager) -> void:

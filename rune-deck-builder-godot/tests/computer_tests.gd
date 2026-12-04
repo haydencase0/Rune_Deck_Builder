@@ -44,6 +44,8 @@ static func run() -> Dictionary:
 	blocked.place_rune(0, 0, 0)
 	blocked.hands[1].slots.clear()
 	checks["no legal move stops turn"] = blocked.play_computer_turn() == 0
+	_check_trained_strategies(checks)
+	_check_damage_strategy(checks)
 	var failures: Array[String] = []
 	for check in checks:
 		if not checks[check]:
@@ -51,5 +53,47 @@ static func run() -> Dictionary:
 	return {
 		"name": "computer_placement",
 		"passed": failures.is_empty(),
-		"details": "legal turns, all placement batches, repeatability, and full round" if failures.is_empty() else ", ".join(failures)
+		"details": "legal turns, repeatability, and all three trained placement strategies" if failures.is_empty() else ", ".join(failures)
 	}
+
+static func _check_trained_strategies(checks: Dictionary) -> void:
+	var catalog := RuneDefinitions.catalog()
+	var runes := ["mend", "study", "dodge", "drink", "dodge", "study", "mend", "inspire", "study", "balance"]
+	for strategy in [ComputerPlayer.Strategy.SLOT_BONUSES, ComputerPlayer.Strategy.FAMILY_BONUSES]:
+		var state := GameState.new()
+		state.start_match()
+		state.confirm_reroll_phase()
+		checks["strategy %d loads its trained model" % strategy] = state.computer.set_strategy(strategy)
+		for index in range(runes.size()):
+			state.hands[0].slots[index] = catalog["study"].duplicate(true)
+			state.hands[1].slots[index] = catalog[runes[index]].duplicate(true)
+		for slot in range(RuneDefinitions.SLOT_COUNT):
+			state.place_rune(0, slot, slot)
+			state.play_computer_turn()
+		checks["strategy %d completes legal battle placements" % strategy] = state.placement.is_complete()
+		var board: Array = state.placement.boards[1]
+		var bonuses := 0
+		for family in PlacementBonuses.BONUS_SLOTS:
+			if strategy == ComputerPlayer.Strategy.SLOT_BONUSES:
+				var slots: Array = PlacementBonuses.BONUS_SLOTS[family]
+				bonuses += int(PlacementBonuses.count_matching_slots(board, family, slots) == slots.size())
+			else:
+				bonuses += int(PlacementBonuses.count_family(board, family) >= PlacementBonuses.FAMILY_THRESHOLD)
+		checks["strategy %d completes its target bonuses" % strategy] = bonuses == (4 if strategy == ComputerPlayer.Strategy.SLOT_BONUSES else 2)
+
+static func _check_damage_strategy(checks: Dictionary) -> void:
+	var catalog := RuneDefinitions.catalog()
+	var runes := ["dodge", "inspire", "roar", "mend", "study", "blind", "boast", "vitalshot", "outwit", "ultimatum"]
+	var state := GameState.new()
+	state.start_match()
+	state.confirm_reroll_phase()
+	checks["damage strategy loads its trained model"] = state.computer.set_strategy(ComputerPlayer.Strategy.DAMAGE)
+	for index in range(runes.size()):
+		state.hands[0].slots[index] = catalog["study"].duplicate(true)
+		state.hands[1].slots[index] = catalog[runes[index]].duplicate(true)
+	for slot in range(RuneDefinitions.SLOT_COUNT):
+		state.place_rune(0, slot, slot)
+		state.play_computer_turn()
+	checks["damage strategy completes legal battle placements"] = state.placement.is_complete()
+	state.resolve_round()
+	checks["damage strategy deals damage with attacks available beyond the first seven runes"] = state.resources[0]["life_lost"] >= 36
